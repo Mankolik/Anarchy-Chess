@@ -4,6 +4,11 @@
 // Pieces are two-letter strings: colour ('w'|'b') + type
 //   P N B R Q K, and X for the Knook (knight + rook).
 //
+// En passant: every double push leaves a "passant" record { sq, owner, ttl }
+// that lives for two plies: the opponent may capture en passant on their
+// reply, and if they don't, the owner may Own Passant on their next turn.
+// Each side has its own record, so an answering double push doesn't erase it.
+//
 // A move is { kind, from:[r,c], to:[r,c], piece, captures:[[r,c]], ... }.
 // moveKey(move) gives a string that is unique among the legal moves of a
 // position, so it can be sent over the network and found again with findMove.
@@ -40,11 +45,7 @@ export function parseFEN(fen) {
     board,
     turn,
     castling: { K: castling.includes('K'), Q: castling.includes('Q'), k: castling.includes('k'), q: castling.includes('q') },
-    ep: epSq,
-    // An en-passant square lives for two plies: the opponent may capture
-    // normally, and if they don't, the owner may Own Passant next turn.
-    epTTL: epSq ? 2 : 0,
-    epOwner: epSq ? other(turn) : null,
+    passants: epSq ? [{ sq: epSq, owner: other(turn), ttl: 2 }] : [],
     half: Number(half),
     full: Number(full),
   };
@@ -62,14 +63,15 @@ export function toFEN(s) {
   });
   const { K, Q, k, q } = s.castling;
   const cast = (K ? 'K' : '') + (Q ? 'Q' : '') + (k ? 'k' : '') + (q ? 'q' : '') || '-';
-  return `${rows.join('/')} ${s.turn} ${cast} ${s.ep ? sq(...s.ep) : '-'} ${s.half} ${s.full}`;
+  const ep = s.passants.find(p => p.owner !== s.turn && p.ttl === 2);
+  return `${rows.join('/')} ${s.turn} ${cast} ${ep ? sq(...ep.sq) : '-'} ${s.half} ${s.full}`;
 }
 
 const cloneState = (s) => ({
   ...s,
   board: s.board.map(row => row.slice()),
   castling: { ...s.castling },
-  ep: s.ep ? s.ep.slice() : null,
+  passants: s.passants.map(p => ({ ...p })),
 });
 
 /* ---------------- move generation ---------------- */
@@ -177,21 +179,21 @@ function pawnMoves(s, side, from, p, out) {
     const t = b[r1][cc];
     if (t && t[0] !== side) push({ kind: 'move', from, to: [r1, cc], piece: p, captures: [[r1, cc]] });
   }
-  if (!s.ep || s.epTTL <= 0) return;
-  const [er, ec] = s.ep;
-  if (Math.abs(ec - c) !== 1) return;
-  // Normal en passant against the opponent's double push.
-  if (s.epOwner !== side && r1 === er && !b[er][ec]) {
-    const victim = [er - dir, ec];
-    if (b[victim[0]][victim[1]] === other(side) + 'P') {
-      out.push({ kind: 'ep', from, to: [er, ec], piece: p, captures: [victim] });
+  for (const { sq: [er, ec], owner } of s.passants) {
+    if (Math.abs(ec - c) !== 1 || b[er][ec]) continue;
+    // Normal en passant against the opponent's double push.
+    if (owner !== side && r1 === er) {
+      const victim = [er - dir, ec];
+      if (b[victim[0]][victim[1]] === other(side) + 'P') {
+        out.push({ kind: 'ep', from, to: [er, ec], piece: p, captures: [victim] });
+      }
     }
-  }
-  // Own Passant: capture your own double-pushed pawn, moving diagonally backwards.
-  if (s.epOwner === side && r - dir === er) {
-    const victim = [er + dir, ec];
-    if (b[victim[0]][victim[1]] === side + 'P' && !b[er][ec]) {
-      out.push({ kind: 'ownpassant', from, to: [er, ec], piece: p, captures: [victim] });
+    // Own Passant: capture your own double-pushed pawn, moving diagonally backwards.
+    if (owner === side && r - dir === er) {
+      const victim = [er + dir, ec];
+      if (b[victim[0]][victim[1]] === side + 'P') {
+        out.push({ kind: 'ownpassant', from, to: [er, ec], piece: p, captures: [victim] });
+      }
     }
   }
 }
@@ -200,16 +202,20 @@ function castleMoves(s, side, from, p, out) {
   const row = side === 'w' ? 7 : 0;
   if (from[0] !== row || from[1] !== 4) return;
   const b = s.board;
-  const opp = other(side);
   const rights = side === 'w' ? { K: s.castling.K, Q: s.castling.Q } : { K: s.castling.k, Q: s.castling.q };
   if (!rights.K && !rights.Q) return;
-  if (isAttacked(s, [row, 4], opp)) return;
-  if (rights.K && b[row][7] === side + 'R' && !b[row][5] && !b[row][6] &&
-      !isAttacked(s, [row, 5], opp) && !isAttacked(s, [row, 6], opp)) {
+  // The king may not castle out of, or through, any square an enemy move could take it on.
+  const safe = (col) => {
+    const t = cloneState(s);
+    t.board[row][4] = null;
+    t.board[row][col] = side + 'K';
+    return !inCheck(t, side);
+  };
+  if (inCheck(s, side)) return;
+  if (rights.K && b[row][7] === side + 'R' && !b[row][5] && !b[row][6] && safe(5)) {
     out.push({ kind: 'castle', side: 'K', from, to: [row, 6], piece: p, captures: [] });
   }
-  if (rights.Q && b[row][0] === side + 'R' && !b[row][1] && !b[row][2] && !b[row][3] &&
-      !isAttacked(s, [row, 3], opp) && !isAttacked(s, [row, 2], opp)) {
+  if (rights.Q && b[row][0] === side + 'R' && !b[row][1] && !b[row][2] && !b[row][3] && safe(3)) {
     out.push({ kind: 'castle', side: 'Q', from, to: [row, 2], piece: p, captures: [] });
   }
 }
@@ -256,7 +262,7 @@ function findKing(s, color) {
   return null;
 }
 
-// Classic attack test, used for castling (where only real attacks matter).
+// Classic attack test: a fast first check before the full one in inCheck.
 function isAttacked(s, target, by) {
   const b = s.board;
   const [r, c] = target;
@@ -316,10 +322,9 @@ export function applyMove(s0, m) {
   const [tr, tc] = m.to;
   const moving = b[fr][fc];
 
-  if (s.ep) {
-    s.epTTL -= 1;
-    if (s.epTTL <= 0) { s.ep = null; s.epOwner = null; s.epTTL = 0; }
-  }
+  for (const p of s.passants) p.ttl -= 1;
+  s.passants = s.passants.filter(p => p.ttl > 0 && !(
+    (m.kind === 'ep' || m.kind === 'ownpassant') && same(p.sq, m.to)));
 
   for (const [cr, cc] of m.captures) b[cr][cc] = null;
 
@@ -351,12 +356,7 @@ export function applyMove(s0, m) {
       b[tr][tc] = m.promo ? side + m.promo : moving;
   }
 
-  if (m.kind === 'ep' || m.kind === 'ownpassant') { s.ep = null; s.epTTL = 0; s.epOwner = null; }
-  if (m.kind === 'double') {
-    s.ep = [(fr + tr) / 2, fc];
-    s.epTTL = 2;
-    s.epOwner = side;
-  }
+  if (m.kind === 'double') s.passants.push({ sq: [(fr + tr) / 2, fc], owner: side, ttl: 2 });
 
   // Castling rights follow the board: a right survives only while the king
   // and that rook have never left their home squares.

@@ -302,3 +302,25 @@ test('random games: keys unique, replay identical, no king ever captured', () =>
   }
   for (const k of ['castle', 'fuse', 'caballo', 'vaticannon']) assert.ok(kinds.has(k), `never saw ${k}`);
 });
+
+test('cannot castle out of or through a Vaticannon-only check', () => {
+  // Out of: Ba4 throws Ba5, which flies b4, through the c3 pawn, d2 and onto e1.
+  const s = parseFEN('4k3/8/8/b7/b7/2P5/8/4K2R w K - 0 1');
+  assert.ok(status(s).check);
+  assert.ok(!legalMoves(s).some(m => m.kind === 'castle'));
+  // Through: Bg4 throws Bh3, which flies through the g2 pawn to f1. Nothing else attacks f1.
+  const t = parseFEN('4k3/8/8/8/6b1/7b/6P1/4K2R w K - 0 1');
+  assert.ok(!status(t).check);
+  assert.ok(!legalMoves(t).some(m => m.kind === 'castle'));
+  // Without the throwing bishop, castling is fine.
+  const u = parseFEN('4k3/8/8/8/8/7b/6P1/4K2R w K - 0 1');
+  assert.ok(legalMoves(u).some(m => m.kind === 'castle'));
+});
+
+test('own passant survives the opponent answering with their own double push', () => {
+  let s = parseFEN('4k3/2p5/8/8/4P3/8/3P4/4K3 w - - 0 1');
+  s = playSeq(s, 'd4', 'c5');
+  const op = legalMoves(s).filter(m => m.kind === 'ownpassant');
+  assert.equal(op.length, 1);
+  assert.equal(sq(...op[0].to), 'd3');
+});
