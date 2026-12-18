@@ -44,8 +44,9 @@ could take it.
 - **Open rooms:** one visitor's tab quietly keeps the room list under the id
   `anarchy-chess-v2-lobby`, and everyone else connects to it. The PeerJS server
   only lets one tab hold an id, so when the keeper closes its tab the others race
-  to take over, exactly one wins, and hosts re-announce their rooms. If a tab
-  vanishes without closing cleanly, the list comes back within ~15 seconds.
+  to take over, exactly one wins, and hosts re-announce their rooms. That
+  usually takes 15–25 seconds; if the keeper's computer drops off the network
+  without closing the tab, it can take a minute or so.
 
 ## Hosting on GitHub Pages
 

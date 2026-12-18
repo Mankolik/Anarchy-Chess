@@ -88,7 +88,7 @@ await test('local game: moves and undo', async () => {
   await p.click('#leaveBtn');
 });
 
-let host, guest, code;
+let host, guest, code; // eslint-disable-line prefer-const
 
 await test('host creates a room and a guest joins by link', async () => {
   host = await openPage();
@@ -128,6 +128,21 @@ await test('takeback needs the opponent to accept', async () => {
   await waitMoves(guest, 1);
   await waitMoves(host, 1);
   await waitStatus(guest, 'Your move');
+});
+
+await test('takebacks asked by both at once are both declined, boards stay equal', async () => {
+  await move(guest, 'e7', 'e5');
+  await waitMoves(host, 2);
+  await move(host, 'g1', 'f3');
+  await waitMoves(guest, 3);
+  await Promise.all([host.click('#undoBtn'), guest.click('#undoBtn')]);
+  await until(host, () => document.getElementById('requestBox').hidden);
+  await until(guest, () => document.getElementById('requestBox').hidden);
+  await host.waitForTimeout(300);
+  if ((await moves(host)).join() !== (await moves(guest)).join()) throw new Error('boards differ');
+  if ((await moves(host)).length !== 3) throw new Error('a takeback was applied');
+  await move(guest, 'b8', 'c6');
+  await waitMoves(host, 4);
 });
 
 await test('resign ends the game on both sides, rematch swaps colours', async () => {
@@ -183,6 +198,20 @@ await test('host reload resumes the room and the guest reconnects', async () => 
   await waitMoves(guest, 2);
 });
 
+await test('a duplicated guest tab takes the seat once, without a tug of war', async () => {
+  const id = await guest.evaluate(() => sessionStorage.getItem('ac-guest-id'));
+  const dup = await guest.context().newPage();
+  dup.on('pageerror', (e) => failures.push(e.message));
+  await dup.addInitScript((v) => sessionStorage.setItem('ac-guest-id', v), id);
+  await dup.goto(guest.url());
+  await waitMoves(dup, 2);
+  await waitStatus(guest, 'Room closed');
+  const before = await host.evaluate(() => window.anarchy.match.channel?.peerId);
+  await host.waitForTimeout(4000);
+  if (await host.evaluate(() => window.anarchy.match.channel?.peerId) !== before) throw new Error('seat changed hands again');
+  if (!(await status(guest)).includes('Room closed')) throw new Error('old tab came back');
+});
+
 await test('room list survives the keeper closing its tab', async () => {
   const lobbyStates = () => Promise.all(pages.map(p => p.isClosed() ? 'closed' : p.evaluate(() => window.anarchy.lobby.state)));
   // The host's reload above may have taken the keeper away; wait for the tabs to settle.
@@ -197,12 +226,16 @@ await test('room list survives the keeper closing its tab', async () => {
   if (keeperIdx < 0) throw new Error(`no keeper among ${states}`);
   if (states.filter(s => s === 'keeper').length !== 1) throw new Error(`several keepers: ${states}`);
   if (!states.every(s => ['keeper', 'member', 'closed'].includes(s))) throw new Error(`not settled: ${states}`);
+  // Look for a room whose host survives: whichever tab kept the list is closed.
+  const survivor = pages[keeperIdx] === host2 ? 'Test room' : 'Bob room';
+  const closingHost = pages[keeperIdx] === host;
   await pages[keeperIdx].context().close();
   const late = await openPage();
-  await until(late, () => document.getElementById('roomList').textContent.includes('Bob room'), undefined, 30000);
+  await until(late, (name) => document.getElementById('roomList').textContent.includes(name), survivor, 45000);
   const after = await lobbyStates();
   if (after.filter(s => s === 'keeper').length !== 1) throw new Error(`keepers after failover: ${after}`);
   console.log('     keeper moved from tab', keeperIdx, 'to tab', after.indexOf('keeper'));
+  if (closingHost) host = null;
 });
 
 await test('joining a code that does not exist shows an error', async () => {

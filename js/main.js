@@ -69,6 +69,10 @@ let localGame = null;
 let match = null;
 let flipped = false;
 let roomMeta = null;        // { name, public, created } for a room we host
+// Bumped whenever the user starts or abandons something, so a slow create/join
+// that finishes after the user moved on is thrown away instead of taking over.
+let generation = 0;
+let joiningCode = null;
 
 const board = new BoardView($('board'), { onMove, choose });
 
@@ -84,6 +88,8 @@ function showScreen(name) {
 }
 
 function goHome() {
+  generation++;
+  joiningCode = null;
   mode = 'home';
   localGame = null;
   if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -95,6 +101,8 @@ function goHome() {
 /* ---------------- local play ---------------- */
 
 function startLocal() {
+  generation++;
+  joiningCode = null;
   leaveMatch();
   mode = 'local';
   localGame = new Game();
@@ -114,12 +122,15 @@ function bindMatch(m) {
 }
 
 async function createRoom({ restore = null } = {}) {
+  const my = ++generation;
+  joiningCode = null;
   leaveMatch();
   mode = 'online';
   showScreen('game');
   setStatus('Creating room…');
   try {
     const m = await Match.host({ name: myName(), color: $('colorSelect').value, restore });
+    if (my !== generation) { m.close(); return; }
     roomMeta = restore?.meta || {
       name: cleanName($('roomNameInput').value).slice(0, 40) || `${myName()}'s room`,
       public: $('publicCheck').checked,
@@ -130,6 +141,7 @@ async function createRoom({ restore = null } = {}) {
     announceRoom();
     render();
   } catch (err) {
+    if (my !== generation) return;
     sessionStorage.removeItem('ac-hosting');
     toast(`Couldn't create the room (${err.type || err.message}). Check your connection and try again.`);
     goHome();
@@ -137,7 +149,9 @@ async function createRoom({ restore = null } = {}) {
 }
 
 async function joinRoom(code) {
-  if (match && match.code === code && match.phase !== 'closed') return;
+  if (joiningCode === code || (match && match.code === code && match.phase !== 'closed')) return;
+  const my = ++generation;
+  joiningCode = code;
   leaveMatch();
   mode = 'online';
   if (location.hash !== '#' + code) history.replaceState(null, '', '#' + code);
@@ -147,21 +161,23 @@ async function joinRoom(code) {
   board.set({ game: new Game(), orientation: 'w', canMove: () => false });
   try {
     const m = await Match.join(code, { name: myName(), guestId });
-    if (mode !== 'online') { m.close(); return; }
+    if (my !== generation) { m.leave(); return; }
+    joiningCode = null;
     bindMatch(m);
     render();
   } catch (err) {
+    if (my !== generation) return;
     toast(err.message || 'Could not join that room.');
     goHome();
   }
 }
 
 function leaveMatch() {
+  sessionStorage.removeItem('ac-hosting');
   if (!match) return;
   match.leave();
   match = null;
   roomMeta = null;
-  sessionStorage.removeItem('ac-hosting');
   announceRoom();
 }
 
@@ -416,6 +432,8 @@ window.addEventListener('hashchange', () => {
   if (code) joinRoom(code);
 });
 window.addEventListener('pagehide', () => { lobby.stop(); match?.peer?.destroy(); });
+// Coming back from the back/forward cache: connections were torn down on pagehide, so start fresh.
+window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 
 /* ---------------- start ---------------- */
 

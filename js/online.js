@@ -9,9 +9,13 @@
 //   guest -> host   hello{name, id}
 //   host  -> guest  start{color, moves, names, resigned}   (new game / resume)
 //                   full                                     (seat taken)
+//                   replaced                                 (same guest opened another tab)
 //   both            move{key, n}  resync  state{moves, resigned}
-//                   resign  undo-req{to}  undo-ok{to}  undo-no
+//                   resign  undo-req{to, n}  undo-ok{to}  undo-no
 //                   rematch-req  rematch-ok  rematch-no  bye
+//
+// Takebacks and resignations are settled by the host, which follows each one
+// with a `state` message, so crossing requests can't leave the sides apart.
 import { Game, other } from './engine.js';
 import {
   Emitter, NetError, openPeer, connectTo, onIncoming, roomPeerId, newRoomCode, randomId,
@@ -89,6 +93,7 @@ export class Match extends Emitter {
   }
 
   admitGuest(ch, { name, id }) {
+    if (this.phase === 'closed') { ch.close(); return; }
     const seatTaken = this.channel && !this.channel.closed;
     const reserved = this.guestId && id !== this.guestId && this.game.history.length && !this.over;
     if ((seatTaken && id !== this.guestId) || reserved) {
@@ -96,7 +101,13 @@ export class Match extends Emitter {
       setTimeout(() => ch.close(), 500);
       return;
     }
-    if (seatTaken) this.channel.close(); // same guest reconnected; drop the stale link
+    if (seatTaken) {
+      // Same guest again: a reload whose old link we haven't noticed dying, or a
+      // duplicated tab. The newest one wins; tell the old one so it stops retrying.
+      const old = this.channel;
+      old.send({ t: 'replaced' });
+      setTimeout(() => old.close(), 300);
+    }
     if (id !== this.guestId) {
       // A new opponent gets a fresh game.
       this.guestId = id;
@@ -134,7 +145,18 @@ export class Match extends Emitter {
     return m;
   }
 
+  // Only one connect loop may run at a time.
   async connectGuest(first) {
+    if (this.connecting) return;
+    this.connecting = true;
+    try {
+      await this.connectLoop(first);
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  async connectLoop(first) {
     for (let i = 0; i < (first ? 2 : RECONNECT_TRIES); i++) {
       if (this.phase === 'closed') return;
       let ch = null;
@@ -153,7 +175,6 @@ export class Match extends Emitter {
         await started;
         return;
       } catch (err) {
-        // Detach the failed link first so its 'close' doesn't start a second reconnect loop.
         if (ch && this.channel === ch) { this.channel = null; ch.close(); }
         if (err.type === 'full') { this.close(); throw err; }
         if (first && err.type === 'peer-unavailable') {
@@ -167,7 +188,7 @@ export class Match extends Emitter {
         await sleep(RECONNECT_DELAY);
       }
     }
-    if (!first) { this.setPhase('closed'); this.emit('notice', 'Lost the connection to the room.'); }
+    if (!first && this.phase !== 'closed') { this.emit('notice', 'Lost the connection to the room.'); this.close(); }
   }
 
   // ---------- shared ----------
@@ -184,12 +205,19 @@ export class Match extends Emitter {
     this.connected = false;
     this.pending = null;
     if (this.phase === 'closed') return;
-    if (this.leftBy) { this.setPhase(this.role === 'host' ? 'waiting' : 'closed'); return; }
+    if (this.leftBy) {
+      if (this.role === 'host') this.setPhase('waiting');
+      else this.close();
+      return;
+    }
     if (this.role === 'host') {
       this.setPhase('away');
-    } else {
+    } else if (!this.connecting) {
       this.setPhase('reconnecting');
-      this.connectGuest(false);
+      this.connectGuest(false).catch((err) => {
+        this.emit('notice', err.message || 'Lost the connection to the room.');
+        this.close();
+      });
     }
   }
 
@@ -219,29 +247,44 @@ export class Match extends Emitter {
         break;
       }
       case 'resync':
-        if (this.role === 'host') this.send({ t: 'state', moves: this.game.keys(), resigned: this.resigned });
+        if (this.role === 'host') this.sendState();
         break;
       case 'state':
         if (this.role === 'guest') this.loadMoves(msg.moves, msg.resigned);
         break;
       case 'resign':
-        this.resigned = other(this.myColor);
+        if (!this.over) this.resigned = other(this.myColor);
         this.pending = null;
+        if (this.role === 'host') this.sendState(); // settles two resignations crossing
         this.emit('change');
         break;
-      case 'undo-req':
-        if (typeof msg.to !== 'number' || msg.to < 0 || msg.to >= this.game.history.length) { this.send({ t: 'undo-no' }); return; }
-        this.pending = { type: 'undo', from: 'them', to: msg.to };
+      case 'replaced':
+        this.emit('notice', 'This game is now open in another tab.');
+        this.close();
+        break;
+      case 'undo-req': {
+        const len = this.game.history.length;
+        // Refuse if anything is already pending (e.g. both asked at once) or the game moved on.
+        if (this.pending || this.over || msg.n !== len || typeof msg.to !== 'number' || msg.to < 0 || msg.to >= len) {
+          this.send({ t: 'undo-no' });
+          return;
+        }
+        this.pending = { type: 'undo', from: 'them', to: msg.to, n: len };
         this.emit('change');
         break;
-      case 'undo-ok':
-        if (this.pending?.type === 'undo' && this.pending.from === 'me' && msg.to === this.pending.to) {
+      }
+      case 'undo-ok': {
+        const mine = this.pending?.type === 'undo' && this.pending.from === 'me' && msg.to === this.pending.to;
+        if (mine) this.emit('notice', 'Takeback accepted.');
+        // The host applies the takeback and tells the guest the result.
+        if (this.role === 'host' && mine && this.pending.n === this.game.history.length) {
           this.game.truncate(msg.to);
-          this.emit('notice', 'Takeback accepted.');
+          this.sendState();
         }
         this.pending = null;
         this.emit('change');
         break;
+      }
       case 'undo-no':
       case 'rematch-no':
         if (this.pending?.from === 'me') this.emit('notice', msg.t === 'undo-no' ? 'Takeback declined.' : 'Rematch declined.');
@@ -249,6 +292,13 @@ export class Match extends Emitter {
         this.emit('change');
         break;
       case 'rematch-req':
+        if (!this.over) return;
+        if (this.pending?.type === 'rematch' && this.pending.from === 'me') {
+          // We both asked: that's a yes from each side.
+          if (this.role === 'host') this.startRematch();
+          else { this.pending = null; this.send({ t: 'rematch-ok' }); }
+          return;
+        }
         this.pending = { type: 'rematch', from: 'them' };
         this.emit('change');
         break;
@@ -276,7 +326,11 @@ export class Match extends Emitter {
 
   requestResync() {
     if (this.role === 'guest') this.send({ t: 'resync' });
-    else this.send({ t: 'state', moves: this.game.keys(), resigned: this.resigned });
+    else this.sendState();
+  }
+
+  sendState() {
+    this.send({ t: 'state', moves: this.game.keys(), resigned: this.resigned });
   }
 
   // ---------- actions from the UI ----------
@@ -304,14 +358,14 @@ export class Match extends Emitter {
     const len = this.game.history.length;
     const to = this.game.state.turn === this.myColor ? len - 2 : len - 1;
     if (to < 0 || this.over || this.pending) return false;
-    this.pending = { type: 'undo', from: 'me', to };
-    this.send({ t: 'undo-req', to });
+    this.pending = { type: 'undo', from: 'me', to, n: len };
+    this.send({ t: 'undo-req', to, n: len });
     this.emit('change');
     return true;
   }
 
   requestRematch() {
-    if (this.pending) return;
+    if (this.pending || !this.over) return;
     this.pending = { type: 'rematch', from: 'me' };
     this.send({ t: 'rematch-req' });
     this.emit('change');
@@ -322,10 +376,12 @@ export class Match extends Emitter {
     if (!p || p.from !== 'them') return;
     this.pending = null;
     if (p.type === 'undo') {
-      if (accept && p.to < this.game.history.length) {
-        this.game.truncate(p.to);
+      if (!accept || p.n !== this.game.history.length) this.send({ t: 'undo-no' });
+      else {
         this.send({ t: 'undo-ok', to: p.to });
-      } else this.send({ t: 'undo-no' });
+        if (this.role === 'host') { this.game.truncate(p.to); this.sendState(); }
+        // A guest waits for the host's `state` to apply it.
+      }
     } else if (p.type === 'rematch') {
       if (!accept) this.send({ t: 'rematch-no' });
       else if (this.role === 'host') this.startRematch();

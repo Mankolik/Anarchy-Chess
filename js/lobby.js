@@ -58,13 +58,15 @@ export class Lobby extends Emitter {
     while (this.running && !this.link) {
       try {
         if (!this.peer || this.peer.destroyed) this.peer = await openPeer();
-        const ch = await connectTo(this.peer, LOBBY_ID, { timeout: 6000 });
+        // The signalling server reports an unknown id only after ~5 s, so wait longer than that.
+        const ch = await connectTo(this.peer, LOBBY_ID, { timeout: 9000 });
         this.attach(ch, 'member');
         return;
       } catch (err) {
         if (!this.running) return;
-        if (err.type === 'peer-unavailable') {
-          // Nobody keeps the list: try to become the keeper.
+        if (err.type === 'peer-unavailable' || err.type === 'timeout') {
+          // Nobody (reachable) keeps the list: try to become the keeper. The
+          // server refuses if someone still holds the id, so this is safe.
           if (await this.tryKeep()) return;
         } else if (['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(err.type)) {
           this.peer?.destroy();

@@ -54,9 +54,17 @@ export function openPeer(id) {
   return new Promise((resolve, reject) => {
     const peer = id ? new window.Peer(id, peerOptions()) : new window.Peer(peerOptions());
     let opened = false;
-    peer.on('open', () => { opened = true; resolve(peer); });
+    const timer = setTimeout(() => {
+      if (!opened) { opened = true; peer.destroy(); reject(new NetError('timeout', 'The connection service did not answer.')); }
+    }, 15000);
+    peer.on('open', () => {
+      if (opened) return;
+      opened = true;
+      clearTimeout(timer);
+      resolve(peer);
+    });
     peer.on('error', (err) => {
-      if (!opened) { peer.destroy(); reject(new NetError(err.type, err.message)); }
+      if (!opened) { opened = true; clearTimeout(timer); peer.destroy(); reject(new NetError(err.type, err.message)); }
     });
     peer.on('disconnected', () => {
       if (!opened || peer.destroyed) return;
@@ -67,9 +75,15 @@ export function openPeer(id) {
 
 // Connects to another peer. Resolves with a Channel once the data channel is open.
 export function connectTo(peer, id, { timeout = 8000 } = {}) {
+  if (peer.destroyed || peer.disconnected) {
+    // PeerJS can't place calls until it is back on the signalling server.
+    return Promise.reject(new NetError('disconnected'));
+  }
   return new Promise((resolve, reject) => {
     let done = false;
-    const conn = peer.connect(id, { reliable: true, serialization: 'json' });
+    // 'binary' (PeerJS's default) splits large messages into chunks; 'json' can't send over 16 KB.
+    const conn = peer.connect(id, { reliable: true, serialization: 'binary' });
+    if (!conn) { reject(new NetError('disconnected')); return; }
     const finish = (err) => {
       if (done) return;
       done = true;
@@ -93,7 +107,10 @@ export function connectTo(peer, id, { timeout = 8000 } = {}) {
 // Accepts incoming connections on a peer, yielding open Channels.
 export function onIncoming(peer, handler) {
   peer.on('connection', (conn) => {
-    conn.on('open', () => handler(new Channel(conn)));
+    // Offers queued while we were away can arrive from peers that already gave up.
+    const timer = setTimeout(() => conn.close(), 15000);
+    conn.on('open', () => { clearTimeout(timer); handler(new Channel(conn)); });
+    conn.on('close', () => clearTimeout(timer));
   });
 }
 
