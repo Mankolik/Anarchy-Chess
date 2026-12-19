@@ -1,0 +1,12 @@
+{
+  "name": "anarchy-chess-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser tests. Needs Playwright with Chromium available. Run: cd tests/e2e && npm install && npm test",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "peer": "1.0.2"
+  }
+}
